@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_USER_HOME: /home/runner/.android
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Test the vendored Defuddle bundle
+        working-directory: tools/defuddle-test
+        run: npm ci --ignore-scripts && npm test
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-36 build-tools;35.0.0
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      # An APK only installs over an older one if both are signed with the same key. The debug
+      # key is kept in the Actions cache, for pushes only. See "Signing" in the README.
+      - name: Restore the debug key
+        if: github.event_name == 'push'
+        uses: actions/cache@v5
+        with:
+          path: /home/runner/.android/debug.keystore
+          key: debug-keystore-v1
+
+      - name: Create a debug key if there is none
+        run: |
+          mkdir -p "$ANDROID_USER_HOME"
+          if [ ! -f "$ANDROID_USER_HOME/debug.keystore" ]; then
+            keytool -genkeypair -keystore "$ANDROID_USER_HOME/debug.keystore" \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Test, lint and build
+        run: ./gradlew -PincludeApp=true :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: share-to-capacities-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
