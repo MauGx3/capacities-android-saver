@@ -1,9 +1,12 @@
 package dev.sharetocapacities.core
 
+import java.net.InetAddress
+import java.net.UnknownHostException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import okhttp3.Dns
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -70,7 +73,7 @@ class ClientsTest {
             """{"id":"a","properties":{"media_URLReference":{"type":"url","url":{"value":"https://example.com/"}}},
             "blocks":{"media_notes":[{"type":"TextBlock","tokens":[{"type":"TextToken","text":"Read with Firecrawl"}]}]}}""",
         )
-        assertEquals(listOf("a"), capacities.searchWeblinks("T"))
+        assertEquals(listOf(Capacities.Found("a", "T")), capacities.searchWeblinks("T"))
         val search = server.takeRequest()
         assertEquals("/objects/search", search.url.encodedPath)
         assertEquals(json("""{"query":"T","limit":50,"structureIds":["MediaWebResource"]}"""), json(search.body!!.utf8()))
@@ -105,13 +108,16 @@ class ClientsTest {
     @Test
     fun scrapesThroughFirecrawl() = runBlocking {
         respond("""{"success":true,"data":{"markdown":"Text","metadata":{"title":"T","description":"D"}}}""")
-        val page = Firecrawl("fc-test", server.url("/")).scrape("https://example.com/a")
+        val page = Firecrawl("fc-test", server.url("/"), dns = resolvesTo("93.184.216.34")).scrape("https://example.com/a")
         assertEquals(PageContent(markdown = "Text", title = "T", description = "D"), page)
         val request = server.takeRequest()
         assertEquals("/v2/scrape", request.url.encodedPath)
         assertEquals("Bearer fc-test", request.headers["Authorization"])
         assertEquals(
-            json("""{"url":"https://example.com/a","formats":["markdown"],"onlyMainContent":true}"""),
+            json(
+                """{"url":"https://example.com/a","formats":["markdown"],"onlyMainContent":true,
+                "parsers":[{"type":"pdf","maxPages":20}],"proxy":"auto"}""",
+            ),
             json(request.body!!.utf8()),
         )
     }
@@ -122,6 +128,38 @@ class ClientsTest {
         assertNull(firecrawl.scrape("http://192.168.0.1/admin"))
         assertNull(firecrawl.scrape("https://example.com/?token=1"))
         assertEquals(0, server.requestCount)
+    }
+
+    private fun resolvesTo(vararg addresses: String) = Dns { _ -> addresses.map { InetAddress.getByName(it) } }
+
+    private fun scrapeWith(dns: Dns): PageContent? {
+        respond("""{"data":{"markdown":"Text"}}""")
+        return runBlocking { Firecrawl("fc-test", server.url("/"), dns = dns).scrape("https://example.com/a") }
+    }
+
+    @Test
+    fun neverSendsNamesThatResolveToPrivateAddresses() {
+        assertNull(scrapeWith(resolvesTo("192.168.1.10")))
+        assertNull(scrapeWith(resolvesTo("93.184.216.34", "10.0.0.1")))
+        assertNull(scrapeWith(resolvesTo("::1")))
+        assertNull(scrapeWith(resolvesTo("fd00::5")))
+        assertNull(scrapeWith(resolvesTo("64:ff9b::c0a8:0101")))
+        assertNull(scrapeWith(Dns { throw UnknownHostException(it) }))
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun sendsNamesThatResolveToPublicAddresses() {
+        // The second is how an IPv6-only mobile network presents an IPv4 site.
+        assertEquals("Text", scrapeWith(resolvesTo("2606:4700::1111"))?.markdown)
+        assertEquals("Text", scrapeWith(resolvesTo("64:ff9b::5db8:d822"))?.markdown)
+    }
+
+    @Test
+    fun anErrorPageFromFirecrawlIsNotText() = runBlocking {
+        respond("""{"data":{"markdown":"Not found","metadata":{"statusCode":404}}}""")
+        val firecrawl = Firecrawl("fc-test", server.url("/"), dns = resolvesTo("93.184.216.34"))
+        assertNull(firecrawl.scrape("https://example.com/a"))
     }
 
     @Test
@@ -136,7 +174,7 @@ class ClientsTest {
         respond("%PDF", 200, "Content-Type" to "application/pdf")
         assertEquals(Download.Unreadable, downloader.get(server.url("/pdf").toString()))
         respond("", 404)
-        assertEquals(Download.Unreadable, downloader.get(server.url("/missing").toString()))
+        assertEquals(Download.Gone, downloader.get(server.url("/missing").toString()))
         respond("", 503)
         assertEquals(Download.Unavailable, downloader.get(server.url("/busy").toString()))
     }

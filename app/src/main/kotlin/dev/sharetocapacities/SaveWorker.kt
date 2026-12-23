@@ -9,6 +9,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -16,6 +17,7 @@ import dev.sharetocapacities.core.Outcome
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 
 class SaveWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
@@ -53,6 +55,11 @@ class SaveWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     companion object {
         private const val ID = "id"
 
+        private fun name(id: String) = "save-$id"
+
+        fun state(context: Context, id: String): Flow<List<WorkInfo>> =
+            WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(name(id))
+
         /** [replace] restarts work that is waiting out a backoff. */
         fun enqueue(context: Context, id: String, replace: Boolean = false) {
             val request = OneTimeWorkRequestBuilder<SaveWorker>()
@@ -62,7 +69,7 @@ class SaveWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
             val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
-            WorkManager.getInstance(context).enqueueUniqueWork("save-$id", policy, request)
+            WorkManager.getInstance(context).enqueueUniqueWork(name(id), policy, request)
         }
     }
 }

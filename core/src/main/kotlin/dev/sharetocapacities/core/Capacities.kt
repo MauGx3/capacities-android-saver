@@ -87,15 +87,20 @@ class Capacities(
         send(request("blocks/append").post(body, idempotencyKey))
     }
 
-    /** POST /objects/search among Weblinks. Returns object ids. */
-    suspend fun searchWeblinks(title: String): List<String> {
+    data class Found(val id: String, val title: String)
+
+    /** POST /objects/search among Weblinks. */
+    suspend fun searchWeblinks(title: String): List<Found> {
         val body = buildJsonObject {
             put("query", title.take(512))
             put("limit", 50)
             putJsonArray("structureIds") { add("MediaWebResource") }
         }
         val results = send(request("objects/search").post(body, null))["results"] as? JsonArray
-        return results.orEmpty().mapNotNull { (it as? JsonObject)?.string("id") }
+        return results.orEmpty().mapNotNull { result ->
+            val obj = result as? JsonObject ?: return@mapNotNull null
+            Found(obj.string("id") ?: return@mapNotNull null, obj.string("title").orEmpty())
+        }
     }
 
     /** GET /object. */

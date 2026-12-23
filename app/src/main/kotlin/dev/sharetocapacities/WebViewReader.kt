@@ -61,8 +61,13 @@ class WebViewReader(private val context: Context) : PhoneReader {
                 loaded.complete(true)
             }
 
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
-                WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+            // The main frame is our own reader.html, with its CSP. Everything else is blanked.
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                if (request.isForMainFrame) {
+                    null
+                } else {
+                    WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
 

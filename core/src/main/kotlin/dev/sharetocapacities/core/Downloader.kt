@@ -14,6 +14,9 @@ sealed interface Download {
     /** Trying again will not help: an error status, not a text page, or too large. */
     data object Unreadable : Download
 
+    /** The page does not exist (404 or 410). */
+    data object Gone : Download
+
     /** A network or server problem that may pass. */
     data object Unavailable : Download
 }
@@ -32,6 +35,7 @@ class Downloader(
                 .header("Accept", "text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8")
                 .build()
             client.newCall(request).execute().use { response ->
+                if (response.code == 404 || response.code == 410) return@use Download.Gone
                 if (!response.isSuccessful) {
                     val temporary = response.code >= 500 || response.code == 408 || response.code == 429
                     return@use if (temporary) Download.Unavailable else Download.Unreadable

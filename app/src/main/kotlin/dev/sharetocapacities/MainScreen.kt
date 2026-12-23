@@ -49,12 +49,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.work.WorkInfo
 import dev.sharetocapacities.core.Capacities
 import dev.sharetocapacities.core.CapacitiesError
 import dev.sharetocapacities.core.Reader
 import dev.sharetocapacities.core.SaveRecord
 import dev.sharetocapacities.core.Status
 import dev.sharetocapacities.core.Urls
+import dev.sharetocapacities.core.forDisplay
 import dev.sharetocapacities.core.isValidKey
 import kotlinx.coroutines.launch
 
@@ -70,7 +72,7 @@ fun MainScreen(app: App) {
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                item { CapacitiesSettings(app.settings) }
+                item { CapacitiesSettings(app) }
                 item { FirecrawlSettings(app.settings, hasFirecrawlKey) { hasFirecrawlKey = it } }
                 item {
                     ThemeSettings(theme) {
@@ -83,7 +85,7 @@ fun MainScreen(app: App) {
                     Text("Recent saves", style = MaterialTheme.typography.titleMedium)
                     if (records.isEmpty()) Text("Share a link to this app to save it.")
                 }
-                items(records.take(50), key = { it.id }) { SaveRow(it, hasFirecrawlKey) }
+                items(records.forDisplay(), key = { it.id }) { SaveRow(it, hasFirecrawlKey) }
             }
         }
     }
@@ -128,7 +130,8 @@ private fun KeyField(label: String, saved: Boolean, value: String, onChange: (St
 }
 
 @Composable
-private fun CapacitiesSettings(settings: Settings) {
+private fun CapacitiesSettings(app: App) {
+    val settings = app.settings
     var input by remember { mutableStateOf("") }
     var saved by remember { mutableStateOf(settings.hasCapacitiesToken) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -147,6 +150,10 @@ private fun CapacitiesSettings(settings: Settings) {
                         saved = true
                         input = ""
                         message = "Saved"
+                        app.store.requeueTokenFailures().forEach { id ->
+                            Notifications.cancel(app, id)
+                            SaveWorker.enqueue(app, id, replace = true)
+                        }
                     } else {
                         message = "That does not look like a token."
                     }
@@ -244,6 +251,13 @@ private fun ThemeSettings(selected: ThemeMode, onSelect: (ThemeMode) -> Unit) {
 }
 
 @Composable
+private fun isWaiting(id: String): Boolean {
+    val context = LocalContext.current
+    val work = remember(id) { SaveWorker.state(context, id) }.collectAsState(emptyList())
+    return work.value.any { it.state == WorkInfo.State.ENQUEUED }
+}
+
+@Composable
 private fun SaveRow(record: SaveRecord, hasFirecrawlKey: Boolean) {
     val context = LocalContext.current
     val open = Notifications.openIntent(record).takeIf { record.status == Status.SAVED }
@@ -258,9 +272,11 @@ private fun SaveRow(record: SaveRecord, hasFirecrawlKey: Boolean) {
             null -> "Saved"
         } + record.error?.let { ". $it" }.orEmpty()
     }
+    // "Try now" cuts a wait short. Restarting a save that is running could interrupt a write.
+    val waiting = record.status == Status.PENDING && isWaiting(record.id)
     val action = when {
         record.status == Status.DUPLICATE -> SaveAction.SAVE_AGAIN
-        record.status == Status.FAILED || record.status == Status.PENDING -> SaveAction.RETRY
+        record.status == Status.FAILED || waiting -> SaveAction.RETRY
         record.linkOnly && hasFirecrawlKey && Urls.isPublic(record.url) -> SaveAction.FIRECRAWL
         else -> null
     }

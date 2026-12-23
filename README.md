@@ -11,9 +11,17 @@ The design is in [docs/design.md](docs/design.md).
 2. In **Capacities on desktop**, open **Settings > Capacities API** and create a token with
    **write access**. A token belongs to one space. Paste it into the app, press **Save**, then
    **Test**. The test only reads, so it also passes for a token without write access.
-3. Optional: paste a [Firecrawl](https://www.firecrawl.dev) API key. It is used only when the
-   phone cannot read a page, or reads under about 150 words. The address of such a page is sent
-   to Firecrawl. Local, private-network and token-carrying addresses never are.
+3. Optional: paste a [Firecrawl](https://www.firecrawl.dev) API key. It is used when the phone
+   cannot read a page, or reads under about 150 words (not for a 404 or 410), and when you ask
+   for a retry. The address of such a page is then sent to Firecrawl. A request costs one
+   credit; a PDF costs one per page, and only the first 20 pages are read. Firecrawl prices some
+   sites (such as X and LinkedIn) higher.
+
+   The app does not send an address with a local or private host name, one whose name resolves
+   on the phone to a private address (or does not resolve), one with a user name or password, or
+   one with a parameter that usually holds a secret (such as `token`, `key`, `code`, `ticket`,
+   `invite` or a signature). This goes by names: it cannot spot a secret in the path or under
+   another parameter name, and it does not check where the address redirects.
 4. In any app, share a link and pick **Save to Capacities**.
 
 ## Install

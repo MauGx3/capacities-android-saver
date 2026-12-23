@@ -2,6 +2,7 @@ package dev.sharetocapacities.core
 
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
@@ -38,12 +39,15 @@ class SaveProcessor(
     private val capacitiesUrl: HttpUrl = "https://api.capacities.io".toHttpUrl(),
     private val firecrawlUrl: HttpUrl = "https://api.firecrawl.dev".toHttpUrl(),
     private val now: () -> Long = System::currentTimeMillis,
+    private val dns: Dns = Dns.SYSTEM,
 ) {
     suspend fun process(id: String): Outcome {
         val record = store.get(id)?.takeIf { it.status == Status.PENDING } ?: return Outcome.Nothing
         val settings = config()
         val token = settings.capacitiesToken
-        if (token == null || !isValidKey(token)) return fail(record, "Add your Capacities token in the app, then retry.")
+        if (token == null || !isValidKey(token)) {
+            return fail(record, "Add your Capacities token in the app, then retry.", needsToken = true)
+        }
         val capacities = Capacities(token, capacitiesUrl)
         return try {
             if (record.appending) append(record, settings, capacities) else create(record, settings, capacities)
@@ -52,7 +56,9 @@ class SaveProcessor(
         } catch (e: CapacitiesError.Temporary) {
             Outcome.Retry()
         } catch (e: CapacitiesError) {
-            fail(record, e.message.orEmpty())
+            val needsToken = e is CapacitiesError.Unauthorized || e is CapacitiesError.NoWriteAccess
+            // Content that was refused is not worth sending again.
+            fail(record, e.message.orEmpty(), needsToken, keepDraft = e !is CapacitiesError.Invalid)
         }
     }
 
@@ -87,6 +93,13 @@ class SaveProcessor(
                 )
             }
             return Outcome.Retry()
+        } catch (e: CapacitiesError) {
+            // Neither the page nor Capacities could be reached: read the page again next time.
+            // The key stays, so a write that did arrive is not repeated.
+            if (draft.pageUnreachable && draft.reader == Reader.NONE) {
+                change(current) { it.copy(draft = null, downloadFailures = 0) }
+            }
+            throw e
         }
         return saved(current, objectId, spaceId, draft.reader)
     }
@@ -99,13 +112,19 @@ class SaveProcessor(
             return null
         }
         val phone = (download as? Download.Page)?.let { readOnPhone(it) }
-        val firecrawl = if (settings.firecrawlFallback && Notes.isThin(phone)) {
+        val firecrawl = if (settings.firecrawlFallback && download != Download.Gone && Notes.isThin(phone)) {
             firecrawl(settings)?.scrape(record.url)
         } else {
             null
         }
         val (page, reader) = Notes.choose(phone, firecrawl)
-        return Draft(Notes.title(page, record.url), Notes.description(page), Notes.body(page), reader)
+        return Draft(
+            Notes.title(page, record.url),
+            Notes.description(page),
+            Notes.body(page),
+            reader,
+            pageUnreachable = download == Download.Unavailable,
+        )
     }
 
     // A page that breaks the reader is still saved, as a link.
@@ -142,20 +161,27 @@ class SaveProcessor(
         return saved(current, objectId, current.spaceId, Reader.FIRECRAWL)
     }
 
+    // GET /object allows 30 calls a minute, so only exact title matches are read, and not all.
     private suspend fun find(capacities: Capacities, record: SaveRecord): String? {
-        val title = record.draft?.title ?: return null
-        return capacities.searchWeblinks(title).firstOrNull { id ->
-            val found = try {
-                capacities.weblinkUrl(capacities.getObject(id))
-            } catch (e: CapacitiesError.NotFound) {
-                null
+        // A dropped draft was a plain link, whose title comes from the URL.
+        val titles = listOfNotNull(record.draft?.title, Notes.title(null, record.url)).distinct()
+        var reads = 0
+        for (title in titles) {
+            for (match in capacities.searchWeblinks(title).filter { it.title.trim() == title }) {
+                if (reads++ >= MAX_DUPLICATE_READS) return null
+                val found = try {
+                    capacities.weblinkUrl(capacities.getObject(match.id))
+                } catch (e: CapacitiesError.NotFound) {
+                    null
+                }
+                if (found != null && Urls.normalize(found) == record.url) return match.id
             }
-            found != null && Urls.normalize(found) == record.url
         }
+        return null
     }
 
     private fun firecrawl(settings: Config): Firecrawl? =
-        settings.firecrawlKey?.takeIf(::isValidKey)?.let { Firecrawl(it, firecrawlUrl) }
+        settings.firecrawlKey?.takeIf(::isValidKey)?.let { Firecrawl(it, firecrawlUrl, dns = dns) }
 
     private fun isStale(record: SaveRecord): Boolean =
         record.firstSentAt?.let { now() - it >= KEY_LIFETIME_MS } == true
@@ -177,27 +203,51 @@ class SaveProcessor(
                     draft = null,
                     firstSentAt = null,
                     error = null,
+                    needsToken = false,
                 )
             },
         )
 
-    /** A failed Firecrawl retry leaves the saved link as it was. */
-    private fun keepLink(record: SaveRecord, message: String): Outcome =
+    /**
+     * A failed Firecrawl retry leaves the saved link as it was. Text already fetched is kept with
+     * its key, so that asking again neither pays twice nor appends twice.
+     */
+    private fun keepLink(
+        record: SaveRecord,
+        message: String,
+        needsToken: Boolean = false,
+        keepDraft: Boolean = true,
+    ): Outcome =
         Outcome.Failed(
             change(record) {
-                it.copy(status = Status.SAVED, appending = false, draft = null, firstSentAt = null, error = message)
+                it.copy(
+                    status = Status.SAVED,
+                    appending = false,
+                    draft = it.draft.takeIf { keepDraft },
+                    firstSentAt = it.firstSentAt.takeIf { keepDraft },
+                    error = message,
+                    needsToken = needsToken,
+                )
             },
         )
 
-    private fun fail(record: SaveRecord, message: String): Outcome =
+    private fun fail(
+        record: SaveRecord,
+        message: String,
+        needsToken: Boolean = false,
+        keepDraft: Boolean = true,
+    ): Outcome =
         if (record.appending) {
-            keepLink(record, message)
+            keepLink(record, message, needsToken, keepDraft)
         } else {
-            Outcome.Failed(change(record) { it.copy(status = Status.FAILED, error = message) })
+            Outcome.Failed(
+                change(record) { it.copy(status = Status.FAILED, error = message, needsToken = needsToken) },
+            )
         }
 
     private companion object {
         const val MAX_DOWNLOAD_RETRIES = 2
+        const val MAX_DUPLICATE_READS = 20
         const val KEY_LIFETIME_MS = 23L * 60 * 60 * 1000
     }
 }

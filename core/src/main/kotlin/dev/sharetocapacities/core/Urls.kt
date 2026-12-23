@@ -1,5 +1,6 @@
 package dev.sharetocapacities.core
 
+import java.net.InetAddress
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -41,14 +42,18 @@ object Urls {
         "access_token", "id_token", "refresh_token", "token", "auth", "apikey", "api_key",
         "password", "passwd", "pwd", "secret", "client_secret", "sig", "signature", "jwt",
         "sessionid", "session_id", "x-amz-signature", "x-amz-credential", "x-amz-security-token",
-        "x-goog-signature",
+        "x-goog-signature", "auth_token", "authtoken", "code", "key", "reset_token", "ticket", "invite",
     )
 
     private val privateSuffixes = listOf(
         ".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".intranet", ".corp",
     )
 
-    /** Whether a URL may be handed to an outside service: a public host and no credentials. */
+    /**
+     * Whether a URL may be handed to an outside service, judged by its text: a public host name,
+     * no user name or password, and no parameter that usually holds a secret. Firecrawl also
+     * checks what the name resolves to.
+     */
     fun isPublic(url: String): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false
         if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
@@ -62,8 +67,26 @@ object Urls {
         return privateSuffixes.none { host.endsWith(it) }
     }
 
+    /**
+     * Whether a resolved address is on the public internet. A name that looks public can still
+     * point into the local network.
+     */
+    fun isPublicAddress(address: InetAddress): Boolean {
+        val bytes = address.address
+        // 64:ff9b::/96 is how IPv6-only mobile networks reach IPv4 hosts: judge the IPv4 address.
+        val translated = bytes.size == 16 &&
+            bytes.copyOf(12).contentEquals(byteArrayOf(0, 0x64, 0xff.toByte(), 0x9b.toByte(), 0, 0, 0, 0, 0, 0, 0, 0))
+        val effective = if (translated) bytes.copyOfRange(12, 16) else bytes
+        return if (effective.size == 4) {
+            isPublicIpv4(effective.map { (it.toInt() and 0xff).toString() })
+        } else {
+            isPublicIpv6(checkNotNull(address.hostAddress))
+        }
+    }
+
     private fun carriesSecret(url: HttpUrl): Boolean {
-        val fragmentNames = url.fragment.orEmpty().split('&').map { it.substringBefore('=') }
+        // A fragment may be parameters itself, or a route followed by a query: #/reset?token=x
+        val fragmentNames = url.fragment.orEmpty().split('?', '&').map { it.substringBefore('=') }
         return (url.queryParameterNames + fragmentNames).any { it.lowercase() in secretParameters }
     }
 

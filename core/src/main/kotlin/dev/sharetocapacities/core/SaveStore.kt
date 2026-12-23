@@ -28,6 +28,8 @@ data class Draft(
     val description: String?,
     val markdown: String,
     val reader: Reader,
+    /** A plain link only because the page could not be reached at the time. */
+    val pageUnreachable: Boolean = false,
 )
 
 @Serializable
@@ -48,8 +50,16 @@ data class SaveRecord(
     val objectId: String? = null,
     val spaceId: String? = null,
     val error: String? = null,
+    /** The last attempt failed because of the Capacities token. */
+    val needsToken: Boolean = false,
 ) {
     val linkOnly: Boolean get() = status == Status.SAVED && reader == Reader.NONE
+}
+
+/** What the list shows: every unfinished save and the newest finished ones. */
+fun List<SaveRecord>.forDisplay(finished: Int = 50): List<SaveRecord> {
+    var shown = 0
+    return filter { it.status == Status.PENDING || it.status == Status.FAILED || ++shown <= finished }
 }
 
 sealed interface Intake {
@@ -85,7 +95,7 @@ class SaveStore(private val file: File, private val now: () -> Long = System::cu
         val same = state.value.filter { it.url == url }
         same.firstOrNull { (it.status == Status.PENDING || it.status == Status.FAILED) && !it.appending }
             ?.let { old ->
-                val record = update(old.id) { it.copy(status = Status.PENDING, error = null, downloadFailures = 0) }
+                val record = update(old.id) { it.copy(status = Status.PENDING, error = null, needsToken = false, downloadFailures = 0) }
                 return Intake.Queued(record!!)
             }
         val saved = same.any { it.status == Status.SAVED || it.appending }
@@ -105,19 +115,28 @@ class SaveStore(private val file: File, private val now: () -> Long = System::cu
     }
 
     fun retry(id: String): Boolean = move(id, { it.status == Status.FAILED }) {
-        it.copy(status = Status.PENDING, error = null, downloadFailures = 0)
+        it.copy(status = Status.PENDING, error = null, needsToken = false, downloadFailures = 0)
     }
 
     fun retryWithFirecrawl(id: String): Boolean = move(id, { it.linkOnly && it.objectId != null }) {
+        // An append that may have arrived is repeated as it was, under the same key.
+        val kept = it.draft != null
         it.copy(
             status = Status.PENDING,
             appending = true,
-            idempotencyKey = UUID.randomUUID().toString(),
-            firstSentAt = null,
-            draft = null,
+            idempotencyKey = if (kept) it.idempotencyKey else UUID.randomUUID().toString(),
+            firstSentAt = it.firstSentAt.takeIf { kept },
             error = null,
+            needsToken = false,
         )
     }
+
+    /** Queues the saves that failed because of the token. Returns their ids. */
+    @Synchronized
+    fun requeueTokenFailures(): List<String> =
+        state.value.filter { it.needsToken }.map { it.id }.filter { id ->
+            retry(id) || retryWithFirecrawl(id)
+        }
 
     @Synchronized
     private fun move(id: String, allowed: (SaveRecord) -> Boolean, change: (SaveRecord) -> SaveRecord): Boolean {

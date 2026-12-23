@@ -2,13 +2,19 @@ package dev.sharetocapacities.core
 
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -74,6 +80,7 @@ class SaveProcessorTest {
         capacitiesUrl = server.url("/"),
         firecrawlUrl = server.url("/"),
         now = { clock },
+        dns = { listOf(InetAddress.getByName("93.184.216.34")) },
     )
 
     private fun process(id: String) = runBlocking { processor().process(id) }
@@ -85,10 +92,26 @@ class SaveProcessorTest {
     /** A public address whose page never downloads: tests do not touch the network. */
     private val publicUrl = "https://nothing.invalid/post"
 
+    private var online = false
+
+    private fun fakeResponse(request: Request, code: Int) = Response.Builder()
+        .request(request)
+        .protocol(Protocol.HTTP_1_1)
+        .code(code)
+        .message("fake")
+        .body("<html></html>".toResponseBody("text/html".toMediaType()))
+        .build()
+
     private val offline = OkHttpClient.Builder()
         .addInterceptor { chain ->
-            if (chain.request().url.host == "nothing.invalid") throw IOException("offline")
-            chain.proceed(chain.request())
+            when (chain.request().url.host) {
+                "nothing.invalid" -> {
+                    if (!online) throw IOException("offline")
+                    fakeResponse(chain.request(), 200)
+                }
+                "gone.invalid" -> fakeResponse(chain.request(), 410)
+                else -> chain.proceed(chain.request())
+            }
         }
         .build()
 
@@ -147,7 +170,7 @@ class SaveProcessorTest {
         reply("/object/url", "{}", 503)
         assertTrue(process(id) is Outcome.Retry)
         clock += 25 * 60 * 60 * 1000
-        reply("/objects/search", """{"results":[{"id":"other"},{"id":"mine"}]}""")
+        reply("/objects/search", """{"results":[{"id":"other","title":"A title"},{"id":"mine","title":"A title"}]}""")
         reply("/object", """{"properties":{"media_URLReference":{"url":{"value":"https://example.org/"}}}}""")
         then("/object", """{"properties":{"media_URLReference":{"url":{"value":"${pageUrl()}"}}}}""")
         assertEquals("mine", (process(id) as Outcome.Saved).record.objectId)
@@ -293,5 +316,125 @@ class SaveProcessorTest {
         file.writeText("not json")
         assertTrue(SaveStore(file).records.value.isEmpty())
         assertTrue(folder.root.list()!!.any { it.startsWith("saves.json.unreadable-") })
+    }
+
+    @Test
+    fun theDuplicateCheckOnlyReadsAFewExactTitles() {
+        val id = store.intake(pageUrl()).record.id
+        reply("/object/url", "{}", 503)
+        then("/object/url", """{"id":"obj-2"}""")
+        process(id)
+        clock += 25 * 60 * 60 * 1000
+        val results = (1..10).joinToString(",") { """{"id":"near$it","title":"A title, nearly"}""" } +
+            "," + (1..40).joinToString(",") { """{"id":"same$it","title":"A title"}""" }
+        reply("/objects/search", """{"results":[$results]}""")
+        reply("/object", """{"properties":{"media_URLReference":{"url":{"value":"https://example.org/"}}}}""")
+        assertTrue(process(id) is Outcome.Saved)
+        val read = sent("/object").map { it.url.queryParameter("id")!! }
+        assertEquals((1..20).map { "same$it" }, read)
+    }
+
+    @Test
+    fun aMissingPublicPageIsNotSentToFirecrawl() {
+        firecrawlKey = "fc-test"
+        val id = store.intake("https://gone.invalid/post").record.id
+        assertTrue((process(id) as Outcome.Saved).record.linkOnly)
+        assertTrue(sent("/v2/scrape").isEmpty())
+    }
+
+    @Test
+    fun aPageMissedForLackOfNetworkIsReadAgain() {
+        val id = store.intake(publicUrl).record.id
+        exhaustDownloads(id)
+        reply("/object/url", "{}", 503)
+        then("/object/url", """{"id":"obj-1"}""")
+        assertTrue(process(id) is Outcome.Retry)
+        online = true
+        val record = (process(id) as Outcome.Saved).record
+        assertEquals(Reader.PHONE, record.reader)
+        val (first, second) = sent("/object/url")
+        assertEquals(first.headers["Idempotency-Key"], second.headers["Idempotency-Key"])
+    }
+
+    @Test
+    fun aDroppedLinkOnlyWriteIsStillFoundADayLater() {
+        val id = store.intake(publicUrl).record.id
+        exhaustDownloads(id)
+        reply("/object/url", "{}", 503)
+        process(id)
+        online = true
+        clock += 25 * 60 * 60 * 1000
+        reply("/objects/search", """{"results":[{"id":"mine","title":"nothing.invalid/post"}]}""")
+        reply("/object", """{"properties":{"media_URLReference":{"url":{"value":"$publicUrl"}}}}""")
+        assertEquals("mine", (process(id) as Outcome.Saved).record.objectId)
+        assertEquals(1, sent("/object/url").size)
+    }
+
+    @Test
+    fun unfinishedSavesAreAlwaysListed() {
+        token = null
+        val failed = store.intake("https://example.com/old").record.id
+        process(failed)
+        val pending = store.intake("https://example.com/waiting").record.id
+        token = "cap-api-test"
+        repeat(60) {
+            clock++
+            process(store.intake("${pageUrl()}?n=$it").record.id)
+        }
+        val shown = store.records.value.forDisplay().map { it.id }
+        assertTrue(failed in shown && pending in shown)
+        assertEquals(52, shown.size)
+    }
+
+    @Test
+    fun aNewTokenQueuesWhatTheOldOneFailed() {
+        reply("/space", "{}", 401)
+        val rejected = store.intake(pageUrl()).record.id
+        process(rejected)
+        reply("/space", """{"id":"space-1"}""")
+        reply("/object/url", """{"code":"cap_invalid_input"}""", 400)
+        val refused = store.intake(publicUrl).record.id
+        exhaustDownloads(refused)
+        process(refused)
+
+        assertEquals(listOf(rejected), store.requeueTokenFailures())
+        assertEquals(Status.PENDING, store.get(rejected)?.status)
+        assertEquals(Status.FAILED, store.get(refused)?.status)
+    }
+
+    @Test
+    fun anUnconfirmedAppendKeepsItsKeyAcrossATokenFailure() {
+        val id = store.intake(publicUrl).record.id
+        exhaustDownloads(id)
+        process(id)
+        firecrawlKey = "fc-test"
+        reply("/v2/scrape", """{"data":{"markdown":"From Firecrawl"}}""")
+        reply("/blocks/append", "{}", 503)
+        then("/blocks/append", "{}", 401)
+        then("/blocks/append", """{"id":"obj-1"}""")
+        store.retryWithFirecrawl(id)
+        assertTrue(process(id) is Outcome.Retry)
+        assertTrue(process(id) is Outcome.Failed)
+
+        assertEquals(listOf(id), store.requeueTokenFailures())
+        assertEquals(Reader.FIRECRAWL, (process(id) as Outcome.Saved).record.reader)
+        assertEquals(1, sent("/v2/scrape").size)
+        assertEquals(1, sent("/blocks/append").map { it.headers["Idempotency-Key"] }.distinct().size)
+
+        // The same holds when the person asks again from the list.
+        firecrawlKey = null
+        val other = store.intake("https://nothing.invalid/other").record.id
+        exhaustDownloads(other)
+        process(other)
+        firecrawlKey = "fc-test"
+        requests.clear()
+        reply("/blocks/append", "{}", 401)
+        then("/blocks/append", """{"id":"obj-1"}""")
+        store.retryWithFirecrawl(other)
+        process(other)
+        assertTrue(store.retryWithFirecrawl(other))
+        assertTrue(process(other) is Outcome.Saved)
+        assertEquals(1, sent("/v2/scrape").size)
+        assertEquals(1, sent("/blocks/append").map { it.headers["Idempotency-Key"] }.distinct().size)
     }
 }

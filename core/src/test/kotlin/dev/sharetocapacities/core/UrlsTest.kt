@@ -65,6 +65,15 @@ class UrlsTest {
             "https://example.com/reset?token=abc",
             "https://example.com/cb#access_token=abc",
             "https://bucket.s3.amazonaws.com/f?X-Amz-Signature=abc",
+            "https://example.com/a?auth_token=1",
+            "https://example.com/a?authtoken=1",
+            "https://example.com/a?code=1",
+            "https://example.com/a?Key=1",
+            "https://example.com/a?reset_token=1",
+            "https://example.com/a?ticket=1",
+            "https://example.com/a?invite=1",
+            "https://example.com/#/reset?token=abc",
+            "https://example.com/#!/doc?x=1&key=abc",
         ).forEach { assertFalse(it, Urls.isPublic(it)) }
     }
 }
