@@ -43,13 +43,28 @@ The APK is a debug build. Android installs an update only if it is signed with t
 the installed app.
 
 - Builds on your own computer use your `~/.android/debug.keystore`, so they update each other.
-- CI keeps its debug key in the GitHub Actions cache, and no key is committed. GitHub deletes a
-  cache that has not been used for 7 days. The next build then has a new key: uninstall the app
-  and install again, which **erases the saved tokens and the list, including unsent links**.
-- Pull request builds use a throwaway key.
-- A workflow run can read the cache, so anyone who can open a pull request could copy this key.
-  Keep the repository private, or remove the cache step.
-- A CI build and a local build have different keys and cannot update each other.
+- CI signs with the key in the optional repository secret `DEBUG_KEYSTORE_BASE64`. Without
+  the secret, **every CI build has a new throwaway key**: to install it over an older one you must
+  first uninstall the app, which **erases the saved tokens and the list, including unsent links**.
+- Pull requests from forks do not receive the secret, so they always use a throwaway key.
+- A CI build and a local build update each other only if both use the same key.
+
+### Create the secret
+
+Make a key outside the repository (the alias and passwords must be exactly these):
+
+```sh
+keytool -genkeypair -keystore ~/capacities-debug.keystore \
+  -storepass android -keypass android -alias androiddebugkey \
+  -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+base64 < ~/capacities-debug.keystore | tr -d '\n'
+```
+
+Copy the output into a new secret named `DEBUG_KEYSTORE_BASE64` under the repository's
+**Settings > Secrets and variables > Actions**. Keep the file as a backup, and never commit it or
+share it: the password is public, so the file alone is enough to sign an update to your app.
+To sign local builds with the same key, copy it to `~/.android/debug.keystore` (this replaces the
+debug key used by your other Android projects).
 
 ## Build and test
 
