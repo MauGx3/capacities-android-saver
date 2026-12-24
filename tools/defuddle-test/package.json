@@ -1,0 +1,12 @@
+{
+  "name": "defuddle-bundle-test",
+  "private": true,
+  "description": "Checks the Defuddle bundle vendored in app assets, with the script the app runs on it.",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "defuddle": "0.19.13",
+    "jsdom": "31.3.0"
+  }
+}

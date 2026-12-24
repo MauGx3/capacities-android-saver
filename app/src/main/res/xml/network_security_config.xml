@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shared links may be plain http. The two APIs that receive keys are HTTPS only. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">api.capacities.io</domain>
+        <domain includeSubdomains="true">api.firecrawl.dev</domain>
+    </domain-config>
+</network-security-config>
